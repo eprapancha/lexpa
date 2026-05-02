@@ -1,9 +1,0 @@
-{:packages
- [{:name "lexicon-vertico"
-   :version "0.1.0"
-   :description "Vertical completion UI for Lexicon"
-   :source "../lexpkgs/vertico"}
-  {:name "lexicon-marginalia"
-   :version "0.1.0"
-   :description "Rich annotations for minibuffer completion candidates"
-   :source "../lexpkgs/marginalia"}]}

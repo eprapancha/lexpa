@@ -1,39 +1,103 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const { execSync } = require("child_process");
 
 const PORT = 3100;
 
-// Load registry
-const registryPath = path.join(__dirname, "registry.edn");
-const registryContent = fs.readFileSync(registryPath, "utf-8");
+// ---------------------------------------------------------------------------
+// Recipe loader — reads recipes/*.edn, clones (or caches) repos locally
+// ---------------------------------------------------------------------------
 
-// Simple EDN parser -- extract package entries
-function parseRegistry(content) {
-  const packages = [];
-  const re = /\{:name\s+"([^"]+)"\s+:version\s+"([^"]+)"\s+:description\s+"([^"]+)"\s+:source\s+"([^"]+)"\}/g;
-  let match;
-  while ((match = re.exec(content)) !== null) {
-    packages.push({
-      name: match[1],
-      version: match[2],
-      description: match[3],
-      source: path.resolve(__dirname, match[4]),
-    });
+const recipesDir = path.join(__dirname, "recipes");
+const cacheDir = path.join(__dirname, ".cache");
+
+function parseRecipe(content) {
+  const name = content.match(/:name\s+"([^"]+)"/)?.[1];
+  const repo = content.match(/:repo\s+"([^"]+)"/)?.[1];
+  const pkgPath = content.match(/:path\s+"([^"]+)"/)?.[1] || ".";
+  const branch = content.match(/:branch\s+"([^"]+)"/)?.[1] || "main";
+  return { name, repo, path: pkgPath, branch };
+}
+
+function loadRecipes() {
+  const recipes = [];
+  if (!fs.existsSync(recipesDir)) return recipes;
+
+  for (const file of fs.readdirSync(recipesDir)) {
+    if (!file.endsWith(".edn")) continue;
+    const content = fs.readFileSync(path.join(recipesDir, file), "utf-8");
+    recipes.push(parseRecipe(content));
   }
-  return packages;
+  return recipes;
 }
 
-const packages = parseRegistry(registryContent);
+function resolvePackageDir(recipe) {
+  // Clone or update the repo in .cache/
+  if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
+
+  const repoDir = path.join(cacheDir, recipe.name);
+
+  if (fs.existsSync(repoDir)) {
+    // Pull latest
+    try {
+      execSync(`git -C "${repoDir}" pull --quiet`, { stdio: "pipe" });
+    } catch (_e) {
+      // Ignore pull errors for offline dev
+    }
+  } else {
+    console.log(`lexpa: cloning ${recipe.repo} -> .cache/${recipe.name}`);
+    execSync(
+      `git clone --depth 1 --branch ${recipe.branch} --single-branch --quiet ` +
+        `https://github.com/${recipe.repo}.git "${repoDir}"`,
+      { stdio: "pipe" }
+    );
+  }
+
+  return path.resolve(repoDir, recipe.path);
+}
+
+// ---------------------------------------------------------------------------
+// Build package map from recipes
+// ---------------------------------------------------------------------------
+
+const recipes = loadRecipes();
 const packageMap = {};
-for (const pkg of packages) {
-  packageMap[pkg.name] = pkg;
+
+for (const recipe of recipes) {
+  try {
+    const dir = resolvePackageDir(recipe);
+    packageMap[recipe.name] = { ...recipe, source: dir };
+    console.log(`lexpa: ${recipe.name} -> ${dir}`);
+  } catch (e) {
+    console.error(`lexpa: failed to resolve ${recipe.name}: ${e.message}`);
+  }
 }
 
-console.log(`lexpa: loaded ${packages.length} package(s): ${packages.map((p) => p.name).join(", ")}`);
+console.log(`lexpa: loaded ${Object.keys(packageMap).length} package(s)`);
+
+// ---------------------------------------------------------------------------
+// Generate registry.edn from package.edn files
+// ---------------------------------------------------------------------------
+
+function generateRegistry() {
+  let edn = "{:version 1\n :packages\n {\n";
+  for (const [name, pkg] of Object.entries(packageMap)) {
+    const pkgEdnPath = path.join(pkg.source, "package.edn");
+    if (fs.existsSync(pkgEdnPath)) {
+      const content = fs.readFileSync(pkgEdnPath, "utf-8");
+      edn += `  "${name}"\n  ${content.trim()}\n`;
+    }
+  }
+  edn += " }}";
+  return edn;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server
+// ---------------------------------------------------------------------------
 
 const server = http.createServer((req, res) => {
-  // CORS headers
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
@@ -53,22 +117,21 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = url.pathname;
 
-  // GET /registry.edn
+  // GET /registry.edn — generated from all package.edn files
   if (pathname === "/registry.edn") {
     res.writeHead(200, { "Content-Type": "application/edn" });
-    res.end(registryContent);
+    res.end(generateRegistry());
     return;
   }
 
-  // GET /packages/<name>/package.edn
-  // GET /packages/<name>/src/<path>
-  const pkgMatch = pathname.match(/^\/packages\/([^/]+)\/(.+)$/);
+  // GET /<package-name>/<path>
+  // e.g., /vertico/package.edn, /vertico/src/lexicon/vertico/core.cljs
+  const pkgMatch = pathname.match(/^\/([^/]+)\/(.+)$/);
   if (pkgMatch) {
     const pkgName = pkgMatch[1];
     const filePath = pkgMatch[2];
 
-    // Find package by name or by short name (e.g., "vertico" matches "lexicon-vertico")
-    const pkg = packageMap[pkgName] || packageMap[`lexicon-${pkgName}`];
+    const pkg = packageMap[pkgName];
     if (!pkg) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end(`Package not found: ${pkgName}`);
@@ -76,9 +139,9 @@ const server = http.createServer((req, res) => {
     }
 
     const fullPath = path.join(pkg.source, filePath);
+    const resolved = path.resolve(fullPath);
 
     // Security: ensure resolved path is within the package source directory
-    const resolved = path.resolve(fullPath);
     if (!resolved.startsWith(pkg.source)) {
       res.writeHead(403, { "Content-Type": "text/plain" });
       res.end("Forbidden");
@@ -94,9 +157,11 @@ const server = http.createServer((req, res) => {
     const content = fs.readFileSync(resolved, "utf-8");
     const ext = path.extname(resolved);
     const contentType =
-      ext === ".edn" ? "application/edn" :
-      ext === ".cljs" ? "text/plain" :
-      "application/octet-stream";
+      ext === ".edn"
+        ? "application/edn"
+        : ext === ".cljs"
+          ? "text/plain"
+          : "application/octet-stream";
 
     res.writeHead(200, { "Content-Type": contentType });
     res.end(content);
@@ -109,5 +174,5 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   console.log(`lexpa: package server running at http://localhost:${PORT}`);
-  console.log(`lexpa: serving ${packages.length} package(s)`);
+  console.log(`lexpa: serving ${Object.keys(packageMap).length} package(s)`);
 });
