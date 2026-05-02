@@ -32,7 +32,41 @@ function loadRecipes() {
   return recipes;
 }
 
+// ---------------------------------------------------------------------------
+// Local overrides — local.edn maps package names to local filesystem paths.
+// This file is gitignored and only used for local development.
+//
+// Example local.edn:
+//   {"vertico" "../lexpkgs/vertico"
+//    "marginalia" "../lexpkgs/marginalia"}
+// ---------------------------------------------------------------------------
+
+const localOverridesPath = path.join(__dirname, "local.edn");
+
+function loadLocalOverrides() {
+  if (!fs.existsSync(localOverridesPath)) return {};
+  const content = fs.readFileSync(localOverridesPath, "utf-8");
+  const overrides = {};
+  const re = /"([^"]+)"\s+"([^"]+)"/g;
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    overrides[match[1]] = path.resolve(__dirname, match[2]);
+  }
+  return overrides;
+}
+
+const localOverrides = loadLocalOverrides();
+
 function resolvePackageDir(recipe) {
+  // Check for local override first
+  if (localOverrides[recipe.name]) {
+    const localDir = localOverrides[recipe.name];
+    if (fs.existsSync(localDir)) {
+      return localDir;
+    }
+    console.warn(`lexpa: local override for ${recipe.name} not found at ${localDir}, falling back to clone`);
+  }
+
   // Clone or update the repo in .cache/
   if (!fs.existsSync(cacheDir)) fs.mkdirSync(cacheDir, { recursive: true });
 

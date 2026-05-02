@@ -1,3 +1,6 @@
+# Local dev overrides (points to local package checkouts)
+local.edn
+
 # Cloned package repos (local dev cache)
 .cache/
 
